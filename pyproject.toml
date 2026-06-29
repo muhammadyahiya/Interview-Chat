@@ -1,0 +1,51 @@
+[project]
+name = "interview-chatbot"
+version = "1.0.0"
+description = "Agentic AI Interview Preparation Assistant powered by local Ollama (llama3.2), CrewAI, MCP tools, web search, deep research and user-defined skills."
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+authors = [{ name = "Interview Chatbot Team" }]
+
+dependencies = [
+    # Agentic framework (bundles LiteLLM for provider-agnostic LLM access)
+    "crewai==0.108.0",
+    # RAG chunking
+    "langchain-text-splitters==0.3.8",
+    # Web UI
+    "streamlit==1.45.0",
+    # PDF read / write
+    "pypdf==5.6.0",
+    "reportlab==4.4.0",
+    # Web search (no API key required)
+    "ddgs>=9.0.0",
+    # Config & validation
+    "python-dotenv==1.1.0",
+    "pydantic==2.11.4",
+    "pydantic-settings>=2.2.0",
+    # MCP client (Model Context Protocol)
+    "mcp>=1.2.0",
+    # HTTP for tools / health checks
+    "requests>=2.31.0",
+    "passlib>=1.7.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+]
+
+[project.scripts]
+interview-chatbot = "interview_chatbot.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/interview_chatbot"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-v"
