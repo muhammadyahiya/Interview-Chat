@@ -3,7 +3,10 @@ from interview_chatbot_lg.memory import (
     SessionMemory, extract_score, get_history_store,
     save_resume, load_resume, save_asked_questions, load_asked_questions,
 )
-from interview_chatbot_lg.service import DIFFICULTY_LEVELS, INTERVIEW_TYPES, _phase_distribution, _parse_numbered_questions
+from interview_chatbot_lg.service import (
+    DIFFICULTY_LEVELS, INTERVIEW_TYPES, _phase_distribution,
+    _parse_numbered_questions, _parse_phased_output,
+)
 from interview_chatbot_lg.tools.coding import parse_problems, run_python
 
 
@@ -145,11 +148,11 @@ def test_transcribe_all_backends_fail(monkeypatch):
 def test_synthesize_prefers_edge_tts(monkeypatch):
     from interview_chatbot_lg import speech
 
-    monkeypatch.setattr(speech, "_tts_edge", lambda t: (b"mp3audio", "audio/mp3"))
+    monkeypatch.setattr(speech, "_tts_edge", lambda t: (b"mp3audio", "audio/mpeg"))
     monkeypatch.setattr(speech, "_tts_macos", lambda t: None)
     monkeypatch.setattr(speech, "_tts_gtts", lambda t: None)
     out = speech.synthesize("read this")
-    assert out == (b"mp3audio", "audio/mp3")
+    assert out == (b"mp3audio", "audio/mpeg")
 
 
 def test_synthesize_falls_through_backends(monkeypatch):
@@ -157,9 +160,9 @@ def test_synthesize_falls_through_backends(monkeypatch):
 
     monkeypatch.setattr(speech, "_tts_edge", lambda t: None)
     monkeypatch.setattr(speech, "_tts_macos", lambda t: None)
-    monkeypatch.setattr(speech, "_tts_gtts", lambda t: (b"ID3audio", "audio/mp3"))
+    monkeypatch.setattr(speech, "_tts_gtts", lambda t: (b"ID3audio", "audio/mpeg"))
     out = speech.synthesize("read this")
-    assert out == (b"ID3audio", "audio/mp3")
+    assert out == (b"ID3audio", "audio/mpeg")
 
 
 # ----- difficulty levels -----
@@ -272,6 +275,58 @@ def test_parse_numbered_questions_strips_numbers():
     text = "1) Tell me about your background.\n2) What motivates you?"
     parsed = _parse_numbered_questions(text)
     assert not parsed[0].startswith("1")
+
+
+# ----- phased batch parsing -----
+def test_parse_phased_output_headers():
+    text = (
+        "## Introduction\n"
+        "1. Walk me through your background in Python.\n"
+        "2. What draws you to AI engineering roles?\n"
+        "## Technical\n"
+        "1. How would you design a scalable RAG pipeline?\n"
+        "2. Explain async vs sync processing trade-offs.\n"
+        "## Closing\n"
+        "1. What questions do you have for the team?\n"
+    )
+    parsed = _parse_phased_output(text, ["Introduction", "Technical", "Closing"])
+    assert len(parsed["Introduction"]) == 2
+    assert len(parsed["Technical"]) == 2
+    assert len(parsed["Closing"]) == 1
+    assert "Python" in parsed["Introduction"][0]
+
+
+def test_parse_phased_output_bracket_and_colon_headers():
+    text = (
+        "[Behavioural]\n"
+        "- Tell me about a conflict you resolved on a team.\n"
+        "Technical:\n"
+        "- How do you debug a production incident effectively?\n"
+    )
+    parsed = _parse_phased_output(text, ["Behavioural", "Technical"])
+    assert len(parsed["Behavioural"]) == 1
+    assert len(parsed["Technical"]) == 1
+
+
+# ----- batch evaluation -----
+def test_evaluate_mock_batch(monkeypatch):
+    from tests.conftest import FakeChain
+    from interview_chatbot_lg import service
+
+    monkeypatch.setattr(service, "build_evaluation_chain",
+                        lambda *a, **k: FakeChain("**Score**: 8/10\nGood."))
+    monkeypatch.setattr(service, "build_code_evaluation_chain",
+                        lambda *a, **k: FakeChain("**Score**: 6/10\nWorks."))
+
+    transcript = [
+        {"phase": "Technical", "question": "Explain decorators", "answer": "They wrap funcs", "type": "interview"},
+        {"phase": "Coding", "question": "Missing number", "type": "coding",
+         "code": "print(sum(range(1,6)) - sum([1,2,4,5]))", "problem": "Find missing number"},
+    ]
+    out = service.evaluate_mock_batch(transcript, topic="Python")
+    assert out[0]["feedback"].startswith("**Score**: 8/10")
+    assert out[1]["feedback"].startswith("**Score**: 6/10")
+    assert "run" in out[1]  # coding item gets execution output
 
 
 # ----- question bank dedup -----

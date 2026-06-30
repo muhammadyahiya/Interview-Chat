@@ -29,6 +29,10 @@ class FakeChain:
         self.calls.append(inputs)
         return self.response
 
+    def batch(self, inputs, *args, **kwargs):
+        self.calls.extend(inputs)
+        return [self.response for _ in inputs]
+
 
 SAMPLE_RESUME = """
 John Doe — Senior Python Developer

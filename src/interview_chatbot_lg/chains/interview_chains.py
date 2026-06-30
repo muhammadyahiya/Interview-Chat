@@ -67,3 +67,8 @@ def build_mock_coding_chain(temperature: float = 0.5) -> Runnable:
 
 def build_resume_questions_chain(temperature: float = 0.6) -> Runnable:
     return prompts.RESUME_QUESTIONS | _llm(temperature) | StrOutputParser()
+
+
+def build_mock_questions_batch_chain(temperature: float = 0.6) -> Runnable:
+    """Single-call chain that generates all interview phases at once."""
+    return prompts.MOCK_QUESTIONS_BATCH | _llm(temperature) | StrOutputParser()

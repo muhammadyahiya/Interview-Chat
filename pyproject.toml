@@ -12,6 +12,8 @@ dependencies = [
     "langchain-core>=0.3.40",
     "langchain-community>=0.3.20",
     "langchain-ollama>=0.2.3",
+    "langchain-huggingface>=0.1.2",
+    "huggingface-hub>=0.24.0",
     "langchain-text-splitters>=0.3.8",
     "langgraph>=0.2.70",
     # MCP tools as LangChain tools

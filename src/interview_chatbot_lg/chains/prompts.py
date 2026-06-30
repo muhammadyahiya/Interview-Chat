@@ -148,6 +148,26 @@ RESUME_QUESTIONS = _prompt(
     "Output ONLY a numbered list of {count} questions. No answers or explanations.\n{skills}"
 )
 
+# Single call that generates ALL interview phases at once (much faster than
+# one call per phase). Output is phase-tagged for deterministic parsing.
+MOCK_QUESTIONS_BATCH = _prompt(
+    "Generate a complete set of UNIQUE mock-interview questions for a '{role}' "
+    "candidate, personalised to their resume.\n\n"
+    "RESUME:\n{resume}\n\n"
+    "KEY SKILLS & EXPERIENCE:\n{skills_extracted}\n\n"
+    "Produce questions for EACH section below, with EXACTLY the requested count:\n"
+    "{plan}\n\n"
+    "Rules:\n"
+    "- Every question must be unique and reference the candidate's actual "
+    "skills/experience where relevant.\n"
+    "- Make technical questions progressively harder.\n"
+    "- DO NOT reuse any of these previously-asked questions:\n{exclude}\n\n"
+    "OUTPUT FORMAT — use these EXACT section headers (one per section), each "
+    "followed by a numbered list:\n{format_hint}\n\n"
+    "Output ONLY the section headers and numbered questions. No preamble, no answers.\n"
+    "{skills}"
+)
+
 MOCK_CODING = _prompt(
     "Create {count} Python coding problems testing data structures and algorithms fundamentals.\n\n"
     "Focus on these categories (pick from): list manipulation, loops, functions, classes/OOP, "

@@ -12,6 +12,7 @@ from .interview_chains import (
     build_code_evaluation_chain,
     build_mock_coding_chain,
     build_resume_questions_chain,
+    build_mock_questions_batch_chain,
 )
 
 __all__ = [
@@ -27,4 +28,5 @@ __all__ = [
     "build_code_evaluation_chain",
     "build_mock_coding_chain",
     "build_resume_questions_chain",
+    "build_mock_questions_batch_chain",
 ]

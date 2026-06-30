@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from .llm import check_ollama_health
+from .llm import check_llm_health
 from .service import run_interview, run_match, run_research
 
 
@@ -25,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="interview-chatbot-lg", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("health", help="Check the Ollama connection.")
+    sub.add_parser("health", help="Check the active LLM provider connection.")
 
     p_i = sub.add_parser("interview", help="Run the parallel interview graph.")
     p_i.add_argument("--role", required=True)
@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "health":
-        ok, msg = check_ollama_health()
+        ok, msg = check_llm_health()
         print(("OK: " if ok else "ERROR: ") + msg)
         return 0 if ok else 1
 

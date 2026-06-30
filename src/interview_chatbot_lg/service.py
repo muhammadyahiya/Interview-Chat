@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from .chains import (
     build_code_evaluation_chain,
@@ -14,9 +15,11 @@ from .chains import (
     build_evaluation_chain,
     build_match_chain,
     build_mock_coding_chain,
+    build_mock_questions_batch_chain,
     build_overall_feedback_chain,
     build_resume_questions_chain,
 )
+from .config import get_settings
 from .graph import run_interview_graph, run_research_graph
 from .memory import (
     extract_score,
@@ -28,7 +31,7 @@ from .memory import (
 )
 from .skills import get_skill_registry
 from .tools.coding import CodingProblem, parse_problems, run_python
-from .tools.question_bank import retrieve_seed_questions, search_web_questions
+from .tools.question_bank import retrieve_seed_questions
 from .tools.rag import ResumeRetriever
 from .tools.web_search import web_search
 
@@ -290,58 +293,136 @@ def _phase_distribution(level: str, interview_type: str = "all") -> list[tuple[s
         ]
 
 
+def _clean_question(line: str) -> str:
+    """Strip list markers / numbering / markdown emphasis from a question line."""
+    line = line.strip()
+    line = re.sub(r"^\s*[-*]\s*", "", line)
+    line = re.sub(r"^\s*\d+[\.\)]\s*", "", line)
+    line = line.strip().strip("*").strip()
+    return line
+
+
 def _parse_numbered_questions(text: str) -> list[str]:
-    """Extract questions from LLM output (numbered list)."""
+    """Extract questions from LLM output (numbered/bulleted list)."""
     questions = []
-    for line in text.strip().split("\n"):
-        line = re.sub(r"^\s*\d+[\.\)]\s*", "", line).strip()
+    for raw in text.strip().split("\n"):
+        line = _clean_question(raw)
+        if line.startswith("#"):
+            continue
         if len(line) > 10 and ("?" in line or len(line) > 20):
             questions.append(line)
     return questions
+
+
+def _parse_phased_output(text: str, labels: list[str]) -> dict[str, list[str]]:
+    """Parse a phase-tagged batch response into ``{label: [questions]}``.
+
+    Recognises headers like ``## Technical`` / ``Technical:`` / ``[Technical]``
+    case-insensitively and collects the questions listed under each.
+    """
+    result: dict[str, list[str]] = {label: [] for label in labels}
+    label_by_lower = {label.lower(): label for label in labels}
+    current: str | None = None
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        # Detect a header: strip markdown/brackets/punctuation and match a label.
+        header = re.sub(r"[#>\[\]*:_\-]", " ", stripped).strip().lower()
+        matched = None
+        for low, original in label_by_lower.items():
+            if header == low or header.startswith(low + " ") or header == low + " phase":
+                matched = original
+                break
+        if matched:
+            current = matched
+            continue
+        if current is None:
+            continue
+        q = _clean_question(stripped)
+        if len(q) > 10 and ("?" in q or len(q) > 20):
+            result[current].append(q)
+    return result
 
 
 def _generate_resume_based_questions(
     role: str, resume: str, phase: str, count: int,
     exclude: set[str], selected_skills: list[str] | None = None,
 ) -> list[str]:
-    """Generate unique questions using resume RAG + web seeds + LLM."""
+    """Per-phase fallback generator (no web search — kept off the hot path)."""
     context = _resume_context(resume)
-    skills_extracted = _extract_skills_from_resume(resume)
-
-    # Get seed questions from the bank (excluding already-asked)
     seeds = retrieve_seed_questions(phase, role, context, limit=3, exclude=exclude)
     seeds_text = "\n".join(f"- {s}" for s in seeds) if seeds else "(none)"
-
-    # Search web for fresh question ideas
+    exclude_text = "\n".join(f"- {q}" for q in list(exclude)[:12]) if exclude else "(none)"
     try:
-        web_seeds = search_web_questions(role, phase, limit=3)
-        web_text = "\n".join(f"- {q}" for q in web_seeds) if web_seeds else "(none)"
-    except Exception:  # noqa: BLE001
-        web_text = "(web search unavailable)"
-
-    exclude_text = "\n".join(f"- {q}" for q in list(exclude)[:20]) if exclude else "(none)"
-
-    try:
-        chain = build_resume_questions_chain()
-        raw = chain.invoke({
-            "count": count,
-            "phase": phase,
-            "role": role,
-            "resume": context,
-            "skills_extracted": skills_extracted,
-            "seeds": seeds_text,
-            "exclude": exclude_text,
-            "web_seeds": web_text,
+        raw = build_resume_questions_chain().invoke({
+            "count": count, "phase": phase, "role": role, "resume": context,
+            "skills_extracted": _extract_skills_from_resume(resume),
+            "seeds": seeds_text, "exclude": exclude_text, "web_seeds": "(none)",
             "skills": _skill_hint(selected_skills),
         })
         parsed = _parse_numbered_questions(raw)
         if parsed:
             return parsed[:count]
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Resume-based question generation failed for %s: %s", phase, exc)
-
-    # Fallback to bank questions (still excluding already-asked)
+        logger.warning("Per-phase generation failed for %s: %s", phase, exc)
     return retrieve_seed_questions(phase, role, context, limit=count, exclude=exclude)
+
+
+def _generate_coding_problems_for_mock(
+    coding_count: int, difficulty: str, selected_skills: list[str] | None,
+) -> list[dict]:
+    """Generate coding problems for the mock flow (runs in its own thread)."""
+    try:
+        raw = build_mock_coding_chain().invoke({
+            "count": coding_count, "difficulty": difficulty,
+            "skills": _skill_hint(selected_skills),
+        })
+        problems = parse_problems(raw)
+        out = []
+        for p in problems[:coding_count]:
+            out.append({
+                "phase": "Coding",
+                "question": f"**{p.title}**\n\n{p.statement}",
+                "type": "coding", "title": p.title, "statement": p.statement,
+            })
+        if out:
+            return out
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Mock coding generation failed: %s", exc)
+    return [{
+        "phase": "Coding",
+        "question": "Write a Python function to find the missing number in a list of integers from 1 to N.",
+        "type": "coding", "title": "Find Missing Number",
+        "statement": "Given a list of N-1 integers in the range [1, N], find the missing number.",
+    }]
+
+
+def _generate_interview_questions_batch(
+    role: str, resume: str, phases: list[tuple[str, str, int]],
+    exclude: set[str], selected_skills: list[str] | None,
+) -> dict[str, list[str]]:
+    """Generate all interview phases in ONE LLM call (runs in its own thread)."""
+    if not phases:
+        return {}
+    plan = "\n".join(f"- {label}: {count} questions" for label, _, count in phases)
+    format_hint = "\n".join(f"## {label}\n1. ...\n" for label, _, _ in phases)
+    exclude_text = "\n".join(f"- {q}" for q in list(exclude)[:15]) if exclude else "(none)"
+    try:
+        raw = build_mock_questions_batch_chain().invoke({
+            "role": role,
+            "resume": _resume_context(resume),
+            "skills_extracted": _extract_skills_from_resume(resume),
+            "plan": plan,
+            "exclude": exclude_text,
+            "format_hint": format_hint,
+            "skills": _skill_hint(selected_skills),
+        })
+        return _parse_phased_output(raw, [label for label, _, _ in phases])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Batch question generation failed: %s", exc)
+        return {}
 
 
 def generate_mock_questions(
@@ -349,55 +430,66 @@ def generate_mock_questions(
     level: str = "Medium", username: str | None = None,
     interview_type: str = "all",
 ) -> list[dict]:
-    """Build a phased list of unique mock-interview questions from the user's resume."""
+    """Build a phased list of unique mock-interview questions from the user's resume.
+
+    Fast path: one batch LLM call for all interview phases, run concurrently with
+    the coding-problem call. Falls back to the question bank to guarantee counts.
+    """
     previously_asked = load_asked_questions(username) if username else set()
+    phases = _phase_distribution(level, interview_type)
+
+    cfg = DIFFICULTY_LEVELS.get(level, DIFFICULTY_LEVELS["Medium"])
+    include_coding = interview_type in ("all", "technical", "coding")
+    coding_count = cfg["total"] if interview_type == "coding" else cfg["coding"]
+
+    # Run the (single) interview-questions call and the coding call in parallel.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_interview = pool.submit(
+            _generate_interview_questions_batch,
+            role, resume, phases, set(previously_asked), selected_skills,
+        ) if phases else None
+        fut_coding = pool.submit(
+            _generate_coding_problems_for_mock,
+            coding_count, cfg["difficulty"], selected_skills,
+        ) if include_coding else None
+
+        phased = fut_interview.result() if fut_interview else {}
+        coding_items = fut_coding.result() if fut_coding else []
+
+    # Assemble interview questions, backfilling from the bank to hit each count.
     all_new_questions: list[str] = []
     questions: list[dict] = []
+    seen_lower = set(previously_asked)
+    context = _resume_context(resume)
 
-    phases = _phase_distribution(level, interview_type)
     for label, phase, count in phases:
-        exclude = previously_asked | {q.strip().lower() for q in all_new_questions}
-        generated = _generate_resume_based_questions(
-            role, resume, phase, count, exclude, selected_skills
-        )
-        for q in generated:
+        picked: list[str] = []
+        for q in phased.get(label, []):
+            ql = q.strip().lower()
+            if ql in seen_lower:
+                continue
+            picked.append(q)
+            seen_lower.add(ql)
+            if len(picked) >= count:
+                break
+        # Backfill from the curated bank if the model under-produced.
+        if len(picked) < count:
+            for q in retrieve_seed_questions(phase, role, context, limit=count * 2, exclude=seen_lower):
+                ql = q.strip().lower()
+                if ql in seen_lower:
+                    continue
+                picked.append(q)
+                seen_lower.add(ql)
+                if len(picked) >= count:
+                    break
+        for q in picked[:count]:
             questions.append({"phase": label, "question": q, "type": "interview"})
             all_new_questions.append(q)
 
-    # Coding questions — included for "all", "technical", and "coding" types
-    cfg = DIFFICULTY_LEVELS.get(level, DIFFICULTY_LEVELS["Medium"])
-    include_coding = interview_type in ("all", "technical", "coding")
-    if include_coding:
-        if interview_type == "coding":
-            coding_count = cfg["total"]
-        else:
-            coding_count = cfg["coding"]
-        difficulty = cfg["difficulty"]
-        try:
-            raw = build_mock_coding_chain().invoke({
-                "count": coding_count,
-                "difficulty": difficulty,
-                "skills": _skill_hint(selected_skills),
-            })
-            problems = parse_problems(raw)
-            for p in problems[:coding_count]:
-                questions.append({
-                    "phase": "Coding",
-                    "question": f"**{p.title}**\n\n{p.statement}",
-                    "type": "coding",
-                    "title": p.title,
-                    "statement": p.statement,
-                })
-                all_new_questions.append(p.title)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Mock coding generation failed: %s", exc)
-            questions.append({
-                "phase": "Coding",
-                "question": "Write a Python function to find the missing number in a list of integers from 1 to N.",
-                "type": "coding",
-                "title": "Find Missing Number",
-                "statement": "Given a list of N-1 integers in the range [1, N], find the missing number.",
-            })
+    # Append coding questions.
+    for item in coding_items[:coding_count]:
+        questions.append(item)
+        all_new_questions.append(item.get("title", ""))
 
     if username and all_new_questions:
         save_asked_questions(username, all_new_questions)
@@ -417,6 +509,77 @@ def evaluate_mock_code(
     topic: str = "", username: str | None = None,
 ) -> dict:
     return evaluate_code(problem, "Python", code, selected_skills, topic=topic, username=username)
+
+
+def _safe_batch(chain, inputs: list[dict], max_concurrency: int) -> list[str]:
+    """Run chain.batch with concurrency; fall back to sequential on failure."""
+    if not inputs:
+        return []
+    try:
+        outs = chain.batch(inputs, config={"max_concurrency": max_concurrency})
+        return [(o or "").strip() for o in outs]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Batch eval failed (%s); running sequentially.", exc)
+        results = []
+        for inp in inputs:
+            try:
+                results.append((chain.invoke(inp) or "").strip())
+            except Exception as e:  # noqa: BLE001
+                results.append(f"Evaluation error: {e!r}")
+        return results
+
+
+def evaluate_mock_batch(
+    transcript: list[dict], selected_skills: list[str] | None = None,
+    topic: str = "", username: str | None = None,
+) -> list[dict]:
+    """Evaluate ALL collected answers at once (concurrently) at interview end.
+
+    Each ``transcript`` item is a dict with ``phase``, ``question``, ``answer``,
+    ``type`` ("interview"/"coding"); coding items may carry ``code``/``problem``.
+    Returns the same list with a ``feedback`` (and ``run`` for coding) key added.
+    """
+    skills = _skill_hint(selected_skills)
+    max_conc = max(2, get_settings().llm_num_parallel)
+
+    interview_idx: list[int] = []
+    interview_inputs: list[dict] = []
+    coding_idx: list[int] = []
+    coding_inputs: list[dict] = []
+
+    for i, item in enumerate(transcript):
+        if item.get("type") == "coding":
+            code = item.get("code") or item.get("answer") or ""
+            run_md = run_python(code).as_markdown() if code.strip() else "_No code submitted._"
+            item["run"] = run_md
+            problem = item.get("problem") or item.get("question", "")
+            coding_inputs.append({
+                "problem": problem, "language": "Python", "code": code,
+                "run_output": f"EXECUTION RESULT:\n{run_md}\n", "skills": skills,
+            })
+            coding_idx.append(i)
+        else:
+            interview_inputs.append({
+                "question": item.get("question", ""),
+                "answer": item.get("answer", ""),
+                "skills": skills,
+            })
+            interview_idx.append(i)
+
+    feedback: dict[int, str] = {}
+    for idx, out in zip(interview_idx, _safe_batch(build_evaluation_chain(), interview_inputs, max_conc)):
+        feedback[idx] = out
+    for idx, out in zip(coding_idx, _safe_batch(build_code_evaluation_chain(), coding_inputs, max_conc)):
+        feedback[idx] = out
+
+    for i, item in enumerate(transcript):
+        fb = feedback.get(i, "_(not evaluated)_")
+        item["feedback"] = fb
+        score = extract_score(fb)
+        kind = "coding" if item.get("type") == "coding" else "mock_answer"
+        _record(username, kind, topic=topic, score=score, summary=item.get("question", "")[:80])
+
+    return transcript
 
 
 def overall_mock_feedback(

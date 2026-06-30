@@ -8,6 +8,17 @@ This is a ground-up re-architecture of the CrewAI version focused on **speed**
 of fragile small-model tool-calling), and **production practices**.
 
 ## ✨ Highlights
+- **Pluggable LLM backend** — uses the **HuggingFace Inference API**
+  (`Qwen/Qwen2.5-7B-Instruct` by default) when `HUGGINGFACE_API_KEY` is set and
+  reachable, and **automatically falls back to local Ollama** otherwise. Set
+  `LLM_PROVIDER=auto|huggingface|ollama`. HF cuts generation latency from minutes
+  (local CPU) to a few seconds.
+- **Fast question generation** — a single batched LLM call produces every
+  interview phase at once, run **concurrently** with coding-problem generation;
+  a full 20-question High interview generates in **~3-5s** (was 5+ min).
+- **Batch evaluation** — answers are collected during the interview and
+  **evaluated all at once** at the end (concurrent `chain.batch`), so each
+  question is instant to move past.
 - **LangGraph orchestration** with **parallel fan-out / fan-in** — resume
   analysis runs first, then skills + HR questions + technical questions are
   generated **concurrently**, then aggregated.
@@ -42,7 +53,7 @@ of fragile small-model tool-calling), and **production practices**.
   `langchain-mcp-adapters`, **web search** with DuckDuckGo (no API key).
 - **Production practices**: typed `TypedDict` graph state with reducers,
   per-node fallbacks, LLM `.with_retry()`, `MemorySaver` checkpointing,
-  structured logging, pydantic-settings config, and a 37-test pytest suite.
+  structured logging, pydantic-settings config, and a 51-test pytest suite.
 
 ## 🧱 Architecture
 ```
@@ -97,10 +108,15 @@ Tests isolate storage to a temp dir and stub the LLM, so they need no live model
 ## ⚙️ Configuration (`.env`)
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_MODEL` | `llama3.2` | Ollama model name |
+| `LLM_PROVIDER` | `auto` | `auto` (HF if key set, else Ollama), `huggingface`, or `ollama` |
+| `HUGGINGFACE_API_KEY` | _(empty)_ | HF Inference API token (also accepts `HF_API_KEY`) |
+| `HF_MODEL` | `Qwen/Qwen2.5-7B-Instruct` | HF chat model id |
+| `HF_TIMEOUT` | `120` | HF request timeout (s) |
+| `HF_MAX_NEW_TOKENS` | `1024` | HF max new tokens per call |
+| `LLM_MODEL` | `llama3.2` | Ollama model name (fallback) |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint |
 | `LLM_TEMPERATURE` | `0.3` | Generation temperature |
-| `LLM_NUM_PARALLEL` | `3` | Max concurrent LLM calls in parallel nodes |
+| `LLM_NUM_PARALLEL` | `3` | Max concurrent LLM calls (parallel nodes + batch eval) |
 | `WEB_SEARCH_MAX_RESULTS` | `5` | Web search result count |
 | `DEEP_RESEARCH_MAX_QUERIES` | `4` | Sub-queries per deep-research run |
 | `MCP_CONFIG_PATH` | _(empty)_ | Path to MCP servers JSON |

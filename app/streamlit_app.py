@@ -21,15 +21,14 @@ import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 
 from interview_chatbot_lg.auth import AuthError, get_user_store  # noqa: E402
-from interview_chatbot_lg.llm import check_ollama_health  # noqa: E402
+from interview_chatbot_lg.llm import check_llm_health  # noqa: E402
 from interview_chatbot_lg.memory import SessionMemory  # noqa: E402
 from interview_chatbot_lg.service import (  # noqa: E402
     DIFFICULTY_LEVELS,
     INTERVIEW_TYPES,
     dashboard_metrics,
     evaluate_code,
-    evaluate_mock_answer,
-    evaluate_mock_code,
+    evaluate_mock_batch,
     generate_coding_problems,
     generate_mock_questions,
     get_learning_path,
@@ -179,8 +178,8 @@ def render_sidebar() -> None:
         if meta:
             st.caption(meta)
 
-        ok, msg = check_ollama_health()
-        (st.success if ok else st.error)(msg)
+        ok, msg = check_llm_health()
+        (st.success if ok else st.warning)(msg)
 
         st.divider()
         st.subheader("🎯 Interview Topic")
@@ -345,11 +344,14 @@ def _voice_answer_widget(idx: int, question: str, voice_on: bool) -> None:
                 audio = synthesize(question)
             if audio:
                 st.session_state[f"tts_audio_{idx}"] = audio
+                st.session_state[f"tts_play_{idx}"] = True
             else:
                 st.warning("Text-to-speech unavailable.")
         saved = st.session_state.get(f"tts_audio_{idx}")
         if saved:
-            st.audio(saved[0], format=saved[1])
+            # Autoplay right after generation; replays available via the player.
+            autoplay = st.session_state.pop(f"tts_play_{idx}", False)
+            st.audio(saved[0], format=saved[1], autoplay=autoplay)
 
     with stt_col:
         st.markdown("##### 🎙️ Speak Your Answer")
@@ -360,7 +362,7 @@ def _voice_answer_widget(idx: int, question: str, voice_on: bool) -> None:
             return
         rec = mic_recorder(
             start_prompt="⏺ Start Recording",
-            stop_prompt="⏹ Stop Recording",
+            stop_prompt="⏹ Stop & transcribe",
             just_once=False,
             use_container_width=True,
             format="wav",
@@ -373,10 +375,11 @@ def _voice_answer_widget(idx: int, question: str, voice_on: bool) -> None:
             if text:
                 existing = st.session_state.get(f"ans_{idx}", "")
                 st.session_state[f"ans_{idx}"] = (existing + " " + text).strip()
-                st.success(f"Transcribed: \"{text}\"")
+                st.toast(f"Transcribed: {text[:60]}…" if len(text) > 60 else f"Transcribed: {text}", icon="✅")
                 st.rerun()
             else:
-                st.warning("Couldn't transcribe — try again or type your answer.")
+                st.warning("Couldn't hear that clearly — try again, speak closer to the mic, or type your answer.")
+        st.caption("Tip: speak clearly; the recorder trims silence automatically.")
     st.markdown("---")
 
 
@@ -417,8 +420,15 @@ def tab_mock() -> None:
 
     voice_on = row1[3].toggle("🎙️ Voice", key="mock_voice_mode",
                                help="Read questions aloud and answer by speaking.")
-    if voice_on and not (stt_available() or tts_available()):
-        st.info("Voice backends unavailable. Install faster-whisper for offline STT.")
+    if voice_on:
+        if not (stt_available() or tts_available()):
+            st.info("Voice backends unavailable. Install faster-whisper for offline STT.")
+        elif not st.session_state.get("_stt_warm"):
+            # Load the Whisper model once up-front so the first answer transcribes fast.
+            from interview_chatbot_lg.speech import warm_up_stt
+            with st.spinner("Loading speech recogniser (one-time)…"):
+                warm_up_stt()
+            st.session_state["_stt_warm"] = True
 
     if st.button("Start / restart mock interview", type="primary"):
         if not st.session_state["resume_text"]:
@@ -431,72 +441,59 @@ def tab_mock() -> None:
                 )
             st.session_state["mock_idx"] = 0
             st.session_state["mock_transcript"] = []
+            st.session_state["mock_evaluated"] = False
+            st.session_state["mock_overall"] = None
+            st.session_state["mock_resources"] = None
             st.rerun()
 
     questions = st.session_state["mock_questions"]
     idx = st.session_state["mock_idx"]
 
     if questions and idx < len(questions):
+        st.caption("💡 Answers are evaluated all at once at the end — just answer and move on.")
         q = questions[idx]
         st.progress(idx / len(questions), text=f"Question {idx + 1} of {len(questions)}")
         phase_badge = q["phase"]
         q_type = q.get("type", "interview")
+        is_last = idx + 1 >= len(questions)
+        next_label = "Finish & evaluate all ✅" if is_last else "Save & next ▶️"
 
         if q_type == "coding":
             st.markdown(f"**[{phase_badge} — Python]**")
             st.markdown(q["question"])
             _voice_answer_widget(idx, q.get("title", q["question"][:200]), voice_on)
 
-            # Split screen: code editor + results
             left, right = st.columns(2)
             with left:
                 st.markdown("##### ✍️ Your Python solution")
                 code = _code_editor("", "python", key=f"mock_code_{idx}", height=300)
             with right:
-                st.markdown("##### 🧪 Results")
-                run_col, submit_col = st.columns(2)
-                do_run = run_col.button("▶️ Run code", key=f"run_mock_{idx}")
-                do_submit = submit_col.button("✅ Submit & evaluate", key=f"sub_mock_{idx}", type="primary")
-
-                if do_run and code and code.strip():
-                    from interview_chatbot_lg.tools.coding import run_python
-                    res = run_python(code)
-                    st.markdown(res.as_markdown())
-
-                if do_submit:
-                    if not code or not code.strip():
-                        st.warning("Write some code first.")
+                st.markdown("##### 🧪 Quick run (optional)")
+                if st.button("▶️ Run code", key=f"run_mock_{idx}"):
+                    if code and code.strip():
+                        from interview_chatbot_lg.tools.coding import run_python
+                        st.markdown(run_python(code).as_markdown())
                     else:
-                        problem_text = f"{q.get('title', 'Problem')}\n{q.get('statement', q['question'])}"
-                        with st.spinner("Running & evaluating…"):
-                            result = evaluate_mock_code(
-                                problem_text, code, _skills(),
-                                topic=_topic(), username=_username(),
-                            )
-                        fb = result["evaluation"]
-                        if result.get("run") and result["run"] != "_No execution performed._":
-                            st.markdown("**Run output:**")
-                            st.markdown(result["run"])
-                        st.markdown("**Evaluation:**")
-                        st.markdown(fb)
-                        st.session_state["mock_transcript"].append({
-                            "phase": phase_badge, "question": q["question"],
-                            "answer": f"```python\n{code}\n```", "feedback": fb,
-                        })
-                        _mem().add("mock_coding", f"Solved: {q.get('title', 'coding problem')}")
-                        st.session_state["mock_idx"] += 1
-                        st.rerun()
+                        st.info("Write some code first.")
+
+            if st.button(next_label, key=f"sub_mock_{idx}", type="primary"):
+                st.session_state["mock_transcript"].append({
+                    "phase": phase_badge, "question": q["question"], "type": "coding",
+                    "title": q.get("title", ""), "problem": q.get("statement", q["question"]),
+                    "code": code or "", "answer": f"```python\n{code or ''}\n```",
+                })
+                _mem().add("mock_coding", f"Answered: {q.get('title', 'coding problem')}")
+                st.session_state["mock_idx"] += 1
+                st.rerun()
         else:
             st.markdown(f"**[{phase_badge}] {q['question']}**")
             _voice_answer_widget(idx, q["question"], voice_on)
             answer = st.text_area(
                 "Your answer (type, or use the mic above)", key=f"ans_{idx}", height=140
             )
-            if st.button("Submit answer", key=f"sub_{idx}", type="primary"):
-                with st.spinner("Evaluating…"):
-                    fb = evaluate_mock_answer(q["question"], answer, _skills(), topic=_topic(), username=_username())
+            if st.button(next_label, key=f"sub_{idx}", type="primary"):
                 st.session_state["mock_transcript"].append(
-                    {"phase": q["phase"], "question": q["question"], "answer": answer, "feedback": fb}
+                    {"phase": q["phase"], "question": q["question"], "answer": answer, "type": "interview"}
                 )
                 _mem().add("mock_answer", f"{q['question'][:60]}")
                 st.session_state["mock_idx"] += 1
@@ -505,39 +502,50 @@ def tab_mock() -> None:
     elif questions and idx >= len(questions):
         st.success("Mock interview complete! 🎉")
 
-        # Per-question results with scores
-        st.markdown("#### 📝 Per-question Results")
-        for i, t in enumerate(st.session_state["mock_transcript"], 1):
-            score = extract_score(t.get("feedback", ""))
-            score_label = f" — **{score}/10**" if score is not None else ""
-            badge = "🟢" if score and score >= 7 else "🟡" if score and score >= 5 else "🔴" if score else "⚪"
-            with st.expander(f"{badge} {i}. [{t['phase']}] {t['question'][:80]}{score_label}"):
-                st.markdown(f"**Your answer:** {t['answer']}")
-                st.markdown("---")
-                st.markdown(t["feedback"])
+        # Batch-evaluate everything in one pass, once.
+        if not st.session_state.get("mock_evaluated"):
+            n = len(st.session_state["mock_transcript"])
+            if st.button(f"📊 Evaluate all {n} answers & build report", type="primary"):
+                with st.spinner(f"Evaluating all {n} answers in parallel…"):
+                    st.session_state["mock_transcript"] = evaluate_mock_batch(
+                        st.session_state["mock_transcript"], _skills(),
+                        topic=_topic(), username=_username(),
+                    )
+                with st.spinner("Summarising performance…"):
+                    st.session_state["mock_overall"] = overall_mock_feedback(
+                        _topic(), st.session_state["mock_transcript"], _skills(), username=_username()
+                    )
+                with st.spinner("Finding learning resources for weak areas…"):
+                    st.session_state["mock_resources"] = get_learning_path(
+                        _topic(), st.session_state["mock_transcript"]
+                    )
+                st.session_state["mock_evaluated"] = True
+                st.rerun()
 
-        # Overall feedback
-        if st.button("📊 Get overall feedback & learning path", type="primary"):
-            with st.spinner("Summarising your performance…"):
-                overall = overall_mock_feedback(_topic(), st.session_state["mock_transcript"], _skills(), username=_username())
-            st.session_state["mock_overall"] = overall
+        if st.session_state.get("mock_evaluated"):
+            overall = st.session_state.get("mock_overall")
+            if overall:
+                st.markdown("#### 📊 Overall Feedback")
+                st.markdown(overall)
 
-            # Search for learning resources for weak areas
-            with st.spinner("Searching for learning resources…"):
-                resources = get_learning_path(_topic(), st.session_state["mock_transcript"])
-            st.session_state["mock_resources"] = resources
+            st.markdown("#### 📝 Per-question Results")
+            for i, t in enumerate(st.session_state["mock_transcript"], 1):
+                score = extract_score(t.get("feedback", ""))
+                score_label = f" — **{score}/10**" if score is not None else ""
+                badge = "🟢" if score and score >= 7 else "🟡" if score and score >= 5 else "🔴" if score else "⚪"
+                with st.expander(f"{badge} {i}. [{t['phase']}] {t['question'][:80]}{score_label}"):
+                    st.markdown(f"**Your answer:** {t.get('answer', '')}")
+                    if t.get("run"):
+                        st.markdown(f"**Run output:** {t['run']}")
+                    st.markdown("---")
+                    st.markdown(t.get("feedback", "_(not evaluated)_"))
 
-        overall = st.session_state.get("mock_overall")
-        if overall:
-            st.markdown("#### 📊 Overall Feedback")
-            st.markdown(overall)
-
-        resources = st.session_state.get("mock_resources")
-        if resources:
-            st.markdown("#### 📚 Learning Path — Recommended Resources")
-            st.caption("Resources for questions you scored below 7/10:")
-            for res in resources:
-                st.markdown(f"- **{res['title']}**\n  {res['snippet']}\n  🔗 [{res['url']}]({res['url']})")
+            resources = st.session_state.get("mock_resources")
+            if resources:
+                st.markdown("#### 📚 Learning Path — Recommended Resources")
+                st.caption("Resources for questions you scored below 7/10:")
+                for res in resources:
+                    st.markdown(f"- **{res['title']}**\n  {res['snippet']}\n  🔗 [{res['url']}]({res['url']})")
 
 
 def tab_coding() -> None:
