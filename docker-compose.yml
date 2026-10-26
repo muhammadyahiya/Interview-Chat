@@ -1,0 +1,37 @@
+# Put LLM settings (OPENROUTER_API_KEY, LLM_MODEL, HF_TOKEN) in backend/.env
+# One command:  docker compose up --build -d
+#   backend  -> http://localhost:8000  (API docs at /docs)
+#   frontend -> http://localhost:8501
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: interview-backend
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      CORS_ORIGINS: http://localhost:${FRONTEND_PORT:-8501}
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - backend-data:/app/data
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: interview-frontend
+    environment:
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "${FRONTEND_PORT:-8501}:8501"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  backend-data:

@@ -62,7 +62,7 @@ uv run interview-chatbot health
 
 ### 4. Launch the UI
 ```bash
-uv run streamlit run app/streamlit_app.py
+uv run cd frontend && streamlit run app.py
 ```
 
 ### 5. Headless CLI examples
@@ -115,3 +115,33 @@ Code lives in `src/interview_chatbot/prep/` (`content.py` question/challenge/res
 ## LLM providers
 
 Default is **OpenRouter** (`LLM_MODEL=openrouter/openai/gpt-oss-20b:free`, key in `OPENROUTER_API_KEY`). Hugging Face: `LLM_MODEL=huggingface/<repo>` with `HF_TOKEN`. Local Ollama: `LLM_MODEL=ollama/llama3.2` and `LLM_BASE_URL=http://localhost:11434`. Copy `.env.example` to `.env`.
+
+
+## Project layout & Docker
+
+```
+backend/    FastAPI API + agents/prep logic (src/interview_chatbot), tests, backend/.env.example
+frontend/   Streamlit UI (app.py) that calls the backend over HTTP (BACKEND_URL)
+Dockerfile.backend  Dockerfile.frontend  docker-compose.yml
+```
+
+**Deploy both containers with one command**
+
+```bash
+cp backend/.env.example backend/.env      # set OPENROUTER_API_KEY (or HF_TOKEN) and LLM_MODEL
+cp .env.example .env                      # optional: SECRET_KEY, BACKEND_PORT, FRONTEND_PORT
+docker compose up --build -d
+```
+
+- Frontend: http://localhost:8501 · Backend API: http://localhost:8000 (docs at `/docs`)
+- Stop: `docker compose down` (user data persists in the `backend-data` volume; `down -v` deletes it).
+- Using Ollama from a container: set `LLM_BASE_URL=http://host.docker.internal:11434` in `backend/.env`.
+- Set a strong `SECRET_KEY` in production (signs login tokens).
+
+**Without Docker**
+
+```bash
+cd backend && uv run uvicorn interview_chatbot.api.app:app --port 8000
+cd frontend && pip install -r requirements.txt && BACKEND_URL=http://localhost:8000 streamlit run app.py
+cd backend && uv run --extra dev pytest        # tests
+```

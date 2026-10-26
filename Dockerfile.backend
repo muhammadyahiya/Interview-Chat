@@ -1,0 +1,16 @@
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app/src DATA_DIR=/app/data SKILLS_DIR=/app/data/skills
+WORKDIR /app
+COPY backend/pyproject.toml ./
+# Install third-party deps only (project code is run from /app/src)
+RUN python - <<'PY' > /tmp/req.txt
+import tomllib; print("\n".join(tomllib.load(open("pyproject.toml","rb"))["project"]["dependencies"]))
+PY
+RUN pip install --no-cache-dir -r /tmp/req.txt
+COPY backend/src ./src
+COPY backend/config ./config
+RUN useradd -m app && mkdir -p /app/data && chown -R app /app
+USER app
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD python -c "import urllib.request as u;u.urlopen('http://localhost:8000/health')" || exit 1
+CMD ["uvicorn", "interview_chatbot.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
