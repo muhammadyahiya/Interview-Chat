@@ -25,9 +25,13 @@ class Settings(BaseSettings):
     )
 
     # ----- LLM -----
-    llm_model: str = Field(default="ollama/llama3.2", alias="LLM_MODEL")
-    llm_base_url: str | None = Field(default="http://localhost:11434", alias="LLM_BASE_URL")
+    llm_model: str = Field(default="openrouter/openai/gpt-oss-20b:free", alias="LLM_MODEL")
+    llm_base_url: str | None = Field(default=None, alias="LLM_BASE_URL")
     llm_api_key: str | None = Field(default=None, alias="LLM_API_KEY")
+    openrouter_api_key: str | None = Field(default=None, alias="OPENROUTER_API_KEY")
+    hf_token: str | None = Field(default=None, alias="HF_TOKEN")
+    app_url: str = Field(default="http://localhost:8501", alias="APP_URL")
+    app_title: str = Field(default="AI Interview Chatbot", alias="APP_TITLE")
     llm_temperature: float = Field(default=0.4, alias="LLM_TEMPERATURE")
 
     # ----- Web search / research -----

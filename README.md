@@ -111,3 +111,7 @@ The suite isolates storage to a temp dir and does **not** require a live LLM.
 5. **📈 History** — every attempt is stored per user; per-skill first → latest improvement and score trend.
 
 Code lives in `src/interview_chatbot/prep/` (`content.py` question/challenge/resource bank, `store.py`, `quiz.py`, `coding.py`, `learning.py`); tests in `tests/test_prep.py` use dummy data and need no LLM.
+
+## LLM providers
+
+Default is **OpenRouter** (`LLM_MODEL=openrouter/openai/gpt-oss-20b:free`, key in `OPENROUTER_API_KEY`). Hugging Face: `LLM_MODEL=huggingface/<repo>` with `HF_TOKEN`. Local Ollama: `LLM_MODEL=ollama/llama3.2` and `LLM_BASE_URL=http://localhost:11434`. Copy `.env.example` to `.env`.

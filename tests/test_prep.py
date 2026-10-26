@@ -87,3 +87,27 @@ def test_coding_error_timeout_and_isolation():
 def test_two_sum_solution_passes():
     code = "def two_sum(nums, target):\n    seen={}\n    for i,n in enumerate(nums):\n        if target-n in seen: return [seen[target-n], i]\n        seen[n]=i\n"
     assert run_challenge(code, CH["c_two_sum"])["passed"] == 3
+
+
+def test_llm_provider_routing(monkeypatch):
+    from interview_chatbot import config, llm
+
+    captured = {}
+    monkeypatch.setattr(llm, "LLM", lambda **kw: captured.update(kw) or kw)
+
+    def build(model, **env):
+        for k, v in {"LLM_MODEL": model, "LLM_BASE_URL": "", **env}.items():
+            monkeypatch.setenv(k, v)
+        config.get_settings.cache_clear()
+        captured.clear()
+        return llm.get_llm()
+
+    kw = build("openrouter/openai/gpt-oss-20b:free", OPENROUTER_API_KEY="k1")
+    assert kw["base_url"] == llm.OPENROUTER_BASE and kw["api_key"] == "k1"
+    assert "HTTP-Referer" in kw["extra_headers"]
+    kw = build("huggingface/org/model", HF_TOKEN="hf1")
+    assert kw["model"] == "openai/org/model" and kw["base_url"] == llm.HF_BASE and kw["api_key"] == "hf1"
+    assert llm.check_ollama_health()[0] is True
+    monkeypatch.setenv("HF_TOKEN", "")
+    config.get_settings.cache_clear()
+    assert llm.check_ollama_health()[0] is False

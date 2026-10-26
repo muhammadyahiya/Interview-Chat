@@ -18,22 +18,42 @@ logger = logging.getLogger(__name__)
 # Cloud providers derive their endpoint internally and must NOT receive a
 # base_url override (doing so produces malformed URLs).
 _CLOUD_PROVIDERS = ("gemini/", "google/", "anthropic/", "cohere/", "mistral/")
+OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+HF_BASE = "https://router.huggingface.co/v1"
 
 
 def get_llm() -> LLM:
-    """Build a configured :class:`crewai.LLM` from application settings."""
-    settings = get_settings()
-    model = settings.llm_model
+    """Build a configured :class:`crewai.LLM`.
 
-    kwargs: dict = {"model": model, "temperature": settings.llm_temperature}
+    Defaults to OpenRouter. ``huggingface/<repo>`` models use the Hugging Face
+    OpenAI-compatible router; ``ollama/...`` and other providers still work.
+    """
+    s = get_settings()
+    model = s.llm_model.strip()
+    low = model.lower()
+    generic_key = (s.llm_api_key or "").strip() or None
+    kwargs: dict = {"temperature": s.llm_temperature}
 
-    if settings.llm_api_key and settings.llm_api_key.strip():
-        kwargs["api_key"] = settings.llm_api_key.strip()
-
-    model_lower = model.lower()
-    is_cloud = any(model_lower.startswith(p) for p in _CLOUD_PROVIDERS)
-    if settings.llm_base_url and not is_cloud:
-        kwargs["base_url"] = settings.llm_base_url
+    if low.startswith("openrouter/"):
+        kwargs.update(
+            model=model,
+            api_key=(s.openrouter_api_key or "").strip() or generic_key,
+            base_url=s.llm_base_url or OPENROUTER_BASE,
+            extra_headers={"HTTP-Referer": s.app_url, "X-Title": s.app_title},
+        )
+    elif low.startswith(("huggingface/", "hf/")):
+        repo = model.split("/", 1)[1]
+        kwargs.update(
+            model=f"openai/{repo}",
+            api_key=(s.hf_token or "").strip() or generic_key,
+            base_url=s.llm_base_url or HF_BASE,
+        )
+    else:
+        kwargs["model"] = model
+        if generic_key:
+            kwargs["api_key"] = generic_key
+        if s.llm_base_url and not low.startswith(_CLOUD_PROVIDERS):
+            kwargs["base_url"] = s.llm_base_url
 
     logger.info("Creating LLM for model=%s", model)
     return LLM(**kwargs)
@@ -46,7 +66,18 @@ def check_ollama_health() -> tuple[bool, str]:
     """
     settings = get_settings()
     if not settings.is_local_llm:
-        return True, f"Using cloud/remote model: {settings.llm_model}"
+        low = settings.llm_model.lower()
+        if low.startswith("openrouter/"):
+            key = settings.openrouter_api_key or settings.llm_api_key
+            name = "OPENROUTER_API_KEY"
+        elif low.startswith(("huggingface/", "hf/")):
+            key = settings.hf_token or settings.llm_api_key
+            name = "HF_TOKEN"
+        else:
+            return True, f"Using cloud/remote model: {settings.llm_model}"
+        if not (key or "").strip():
+            return False, f"Set {name} in .env to use {settings.llm_model}."
+        return True, f"Using {settings.llm_model}"
 
     base = (settings.llm_base_url or "http://localhost:11434").rstrip("/")
     # Model name after the "ollama/" prefix, e.g. "llama3.2".
