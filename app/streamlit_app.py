@@ -23,6 +23,19 @@ from interview_chatbot.crew import (  # noqa: E402
     run_research,
 )
 from interview_chatbot.llm import check_ollama_health  # noqa: E402
+from interview_chatbot.prep import (  # noqa: E402
+    CHALLENGES,
+    PASS_THRESHOLD,
+    SKILLS,
+    ProgressStore,
+    build_quiz,
+    detect_skills,
+    grade_quiz,
+    improvement,
+    learning_plan,
+    retest_skills,
+    run_challenge,
+)
 from interview_chatbot.skills import get_skill_registry  # noqa: E402
 from interview_chatbot.tools import deep_research, web_search  # noqa: E402
 from interview_chatbot.tools.web_search_tool import format_results  # noqa: E402
@@ -38,6 +51,10 @@ def _init_state() -> None:
     st.session_state.setdefault("user", None)
     st.session_state.setdefault("resume_text", "")
     st.session_state.setdefault("interview_result", None)
+
+
+def _progress() -> ProgressStore:
+    return ProgressStore(st.session_state["user"]["username"])
 
 
 def _selected_skill_slugs() -> list[str]:
@@ -103,13 +120,18 @@ def render_sidebar() -> None:
 
         st.divider()
         st.subheader("📄 Resume")
+        store = _progress()
+        if not st.session_state["resume_text"]:
+            st.session_state["resume_text"] = store.load_resume()
         uploaded = st.file_uploader("Upload resume (PDF)", type=["pdf"])
         if uploaded is not None:
             st.session_state["resume_text"] = extract_text_from_pdf(uploaded)
+            store.save_resume(st.session_state["resume_text"])
             st.success(f"Loaded {len(st.session_state['resume_text'])} characters.")
         pasted = st.text_area("…or paste resume text", height=120)
-        if pasted.strip():
+        if pasted.strip() and pasted.strip() != st.session_state["resume_text"]:
             st.session_state["resume_text"] = pasted.strip()
+            store.save_resume(pasted.strip())
         if st.session_state["resume_text"]:
             st.caption("✅ Resume ready.")
 
@@ -144,6 +166,8 @@ def render_sidebar() -> None:
 
         st.divider()
         if st.button("Logout"):
+            for k in ("user", "resume_text", "quiz", "quiz_result", "interview_result"):
+                st.session_state.pop(k, None)
             st.session_state["user"] = None
             st.rerun()
 
@@ -249,6 +273,133 @@ def render_research_tab() -> None:
             st.markdown(briefing)
 
 
+def _skill_name(slug: str) -> str:
+    return SKILLS.get(slug, {}).get("name", slug)
+
+
+def render_assessment_tab() -> None:
+    st.subheader("📝 Skill Assessment & Re-test")
+    store = _progress()
+    unlocked = retest_skills(store)
+    detected = detect_skills(st.session_state["resume_text"])
+    mode_opts = ["Diagnostic (resume skills)", "Custom skills"] + (["Re-test (after learning)"] if unlocked else [])
+    mode = st.radio("Mode", mode_opts, horizontal=True)
+    if mode.startswith("Re-test"):
+        skills = unlocked
+        st.info("Unlocked after completing the learning items: " + ", ".join(_skill_name(s) for s in skills))
+    elif mode.startswith("Custom"):
+        skills = st.multiselect("Skills", list(SKILLS), format_func=_skill_name)
+    else:
+        skills = detected or list(SKILLS)
+        st.caption("Skills from your resume: " + (", ".join(_skill_name(s) for s in detected) or "none detected — using all"))
+    per_skill = st.slider("Questions per skill", 1, 4, 2)
+
+    if st.button("▶ Start assessment", type="primary", disabled=not skills):
+        st.session_state["quiz"] = build_quiz(skills, per_skill, seen=store.seen_question_ids())
+        st.session_state["quiz_result"] = None
+
+    quiz = st.session_state.get("quiz")
+    if quiz:
+        with st.form("quiz_form"):
+            answers = {}
+            for i, q in enumerate(quiz, 1):
+                choice = st.radio(f"{i}. [{_skill_name(q['skill'])}] {q['q']}", q["options"], index=None, key=f"ans_{q['id']}")
+                answers[q["id"]] = q["options"].index(choice) if choice is not None else -1
+            submitted = st.form_submit_button("Submit")
+        if submitted:
+            graded = grade_quiz(quiz, answers)
+            store.record_attempt("quiz", graded["results"], {"question_ids": [q["id"] for q in quiz]})
+            st.session_state["quiz_result"] = graded
+            st.session_state["quiz"] = None
+            st.rerun()
+
+    graded = st.session_state.get("quiz_result")
+    if graded:
+        for skill, (c, t) in graded["results"].items():
+            pct = 100 * c / t
+            (st.success if pct >= PASS_THRESHOLD else st.warning)(f"{_skill_name(skill)}: {c}/{t} ({pct:.0f}%)")
+        with st.expander("Answer review"):
+            for r in graded["review"]:
+                st.markdown(f"{'✅' if r['correct'] else '❌'} **{r['id']}** — {r['right_answer']}. _{r['explain']}_")
+        st.info("Check the 📚 Learning Path tab for recommended next steps.")
+
+
+@st.dialog("💻 Coding window", width="large")
+def _coding_window(challenge: dict) -> None:
+    st.markdown(f"**{challenge['title']}** — {_skill_name(challenge['skill'])}")
+    st.write(challenge["prompt"])
+    code = st.text_area("Your solution (Python)", value=challenge["starter"], height=260, key=f"code_{challenge['id']}")
+    if st.button("▶ Run & evaluate", type="primary"):
+        res = run_challenge(code, challenge)
+        _progress().record_attempt("coding", {challenge["skill"]: (res["passed"], res["total"])},
+                                   {"challenge_id": challenge["id"]})
+        if res["error"]:
+            st.error(res["error"])
+        (st.success if res["passed"] == res["total"] else st.warning)(f"Passed {res['passed']}/{res['total']} tests")
+        for i, c in enumerate(res["cases"], 1):
+            st.markdown(f"{'✅' if c['passed'] else '❌'} Test {i}: input `{c['args']}` expected `{c['expected']}` got `{c['got']}` {c.get('error', '')}")
+
+
+def render_coding_tab() -> None:
+    st.subheader("💻 Coding Lab")
+    st.caption("Opens an editor window; code runs in a local sandboxed subprocess (5s limit).")
+    for ch in CHALLENGES:
+        cols = st.columns([4, 1])
+        cols[0].markdown(f"**{ch['title']}** · {_skill_name(ch['skill'])}")
+        if cols[1].button("Launch", key=f"launch_{ch['id']}"):
+            _coding_window(ch)
+
+
+def render_learning_tab() -> None:
+    st.subheader("📚 Learning Path")
+    store = _progress()
+    plan = learning_plan(store)
+    if not plan:
+        st.info("No weak areas yet. Take an assessment or coding challenge first!")
+    for p in plan:
+        st.markdown(f"### {p['name']} — {p['score']:.0f}% (target {PASS_THRESHOLD}%)")
+        for r in p["resources"]:
+            cols = st.columns([5, 1])
+            if r["kind"] == "url":
+                cols[0].markdown(f"🔗 [{r['title']}]({r['url']}) · ~{r['minutes']} min")
+            else:
+                with cols[0].expander(f"⚡ Byte: {r['title']} (~{r['minutes']} min)"):
+                    st.write(r["body"])
+            done = cols[1].checkbox("Done", value=r["done"], key=f"done_{r['id']}")
+            if done != r["done"]:
+                store.set_completed(r["id"], done)
+                st.rerun()
+        st.success("✅ Re-test unlocked — go to the Assessment tab.") if p["retest_ready"] else st.caption(
+            "Complete all items to unlock the re-test."
+        )
+        with st.expander("➕ Add your own learning URL"):
+            with st.form(f"url_{p['skill']}", clear_on_submit=True):
+                title, url = st.text_input("Title"), st.text_input("URL (https://…)")
+                if st.form_submit_button("Add"):
+                    try:
+                        store.add_custom_resource(p["skill"], title, url)
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+
+def render_history_tab() -> None:
+    st.subheader("📈 History & Progress")
+    store = _progress()
+    attempts = store.attempts()
+    if not attempts:
+        st.info("No attempts yet.")
+        return
+    for skill, v in improvement(store).items():
+        st.markdown(f"**{_skill_name(skill)}**: {v['first']:.0f}% → {v['latest']:.0f}% ({v['delta']:+.0f}) · {v['attempts']} attempt(s) {'✅' if v['passed'] else '⚠️'}")
+    st.line_chart({"score": [a["score"] for a in attempts]})
+    st.dataframe(
+        [{"when": a["ts"][:16].replace("T", " "), "type": a["kind"], "score %": a["score"],
+          "skills": ", ".join(_skill_name(s) for s in a["skills"])} for a in reversed(attempts)],
+        use_container_width=True,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -261,7 +412,8 @@ def main() -> None:
     render_sidebar()
     st.title("🤖 AI Interview Chatbot")
     tabs = st.tabs(
-        ["🎯 Interview", "🎤 Mock Interview", "📊 JD Match", "🔬 Research"]
+        ["🎯 Interview", "🎤 Mock Interview", "📊 JD Match", "🔬 Research",
+         "📝 Assessment", "💻 Coding Lab", "📚 Learning Path", "📈 History"]
     )
     with tabs[0]:
         render_interview_tab()
@@ -271,6 +423,14 @@ def main() -> None:
         render_match_tab()
     with tabs[3]:
         render_research_tab()
+    with tabs[4]:
+        render_assessment_tab()
+    with tabs[5]:
+        render_coding_tab()
+    with tabs[6]:
+        render_learning_tab()
+    with tabs[7]:
+        render_history_tab()
 
 
 main()

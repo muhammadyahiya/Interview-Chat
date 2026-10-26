@@ -101,3 +101,13 @@ The suite isolates storage to a temp dir and does **not** require a live LLM.
   Web search and deep research are also exposed directly in the UI so the
   features work regardless of the LLM's tool-calling reliability.
 - To use a more capable cloud model, set `LLM_MODEL` and `LLM_API_KEY`.
+
+## Mock-interview prep & learning cycle
+
+1. **Login / register**, upload a resume (PDF or paste) — it is saved per user and used to pick assessment skills.
+2. **📝 Assessment** — diagnostic quiz on skills detected from the resume (or custom skills).
+3. **💻 Coding Lab** — *Launch* opens a coding window (modal); Python solutions run against hidden-style test cases in a sandboxed subprocess (isolated interpreter, empty env, 5s timeout, CPU/file rlimits — best-effort local sandbox, use a container for untrusted users).
+4. **📚 Learning Path** — skills scoring below 70% get URL resources and bite-size "byte" lessons (you can add your own URLs). Completing all items unlocks a **re-test** (prefers unseen questions).
+5. **📈 History** — every attempt is stored per user; per-skill first → latest improvement and score trend.
+
+Code lives in `src/interview_chatbot/prep/` (`content.py` question/challenge/resource bank, `store.py`, `quiz.py`, `coding.py`, `learning.py`); tests in `tests/test_prep.py` use dummy data and need no LLM.
